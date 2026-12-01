@@ -55,7 +55,7 @@ uvicorn gadyen.api:app --reload
 | `SECURITY.md` | Threat model, trust boundaries, mitigations, evidence |
 
 
-# Elliot's Additions
+# Additions
 
 ## Starting up Server
 1. Install mysql (See installation instructions)
