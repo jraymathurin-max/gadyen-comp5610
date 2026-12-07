@@ -36,13 +36,7 @@
     </div>
 
     <script src="/network-bg.js"></script>
-    <script>
-        const params = new URLSearchParams(window.location.search);
-        document.getElementById("email").value = params.get("email") || "";
+    <script src="/verify.js"></script>
 
-        if (params.get("error")) {
-            document.getElementById("error-msg").style.display = "block";
-        }
-    </script>
 </body>
 </html>

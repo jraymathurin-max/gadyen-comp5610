@@ -2,10 +2,16 @@ import os
 import bcrypt
 import mysql.connector
 import mysql.connector.pooling
+import base64
+import hmac, hashlib
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from dotenv import load_dotenv
 from contextlib import contextmanager
 
 load_dotenv()
+
+KEY = base64.b64decode(os.getenv("AES_KEY"))
+INDEX_KEY = base64.b64decode(os.getenv("INDEX_KEY"))
 
 pool = mysql.connector.pooling.MySQLConnectionPool(
     pool_name="gadyen_pool",
@@ -35,6 +41,19 @@ def get_cursor(commit=False):
         cur.close()
         connection.close()  # Returns connection to the pool
 
+def aes_encrypt(plaintext: str) -> str:
+    nonce = os.urandom(12)
+    ciphertext = AESGCM(KEY).encrypt(nonce, plaintext.encode("utf-8"), None)
+    return base64.b64encode(nonce + ciphertext).decode("utf-8")
+
+def aes_decrypt(token: str) -> str:
+    raw = base64.b64decode(token)
+    nonce, ciphertext = raw[:12], raw[12:]
+    return AESGCM(KEY).decrypt(nonce, ciphertext, None).decode("utf-8")
+
+def blind_index(value: str) -> str:
+    return hmac.new(INDEX_KEY, value.strip().lower().encode(), hashlib.sha256).hexdigest()
+
 
 def get_table():
     with get_cursor(commit=True) as cur:
@@ -48,9 +67,10 @@ def get_table():
         cur.execute("""
             CREATE TABLE IF NOT EXISTS user_info (
                 id INT AUTO_INCREMENT PRIMARY KEY,
-                user_id INT NOT NULL,
-                name VARCHAR(255) NOT NULL,
-                email VARCHAR(255) NOT NULL UNIQUE,
+                user_id INT NOT NULL UNIQUE,
+                name_enc TEXT NOT NULL,
+                email_enc TEXT NOT NULL,
+                email_idx CHAR(64) NOT NULL UNIQUE,
                 FOREIGN KEY (user_id) REFERENCES user_login(id)
             )
         """)
@@ -111,10 +131,24 @@ def add_user(username, password, name=None, email=None):
         user_id = cur.lastrowid
         if name and email:
             cur.execute(
-                "INSERT INTO user_info (user_id, name, email) VALUES (%s,%s,%s)",
-                (user_id, name, email),
+                "INSERT INTO user_info (user_id, name_enc, email_enc, email_idx) VALUES (%s,%s,%s,%s)",
+                (user_id, aes_encrypt(name), aes_encrypt(email), blind_index(email)),
             )
     print(f"{username} added")
+
+def email_taken(email):
+    with get_cursor() as cur:
+        cur.execute("SELECT 1 FROM user_info WHERE email_idx = %s", (blind_index(email),))
+       
+        return cur.fetchone() is not None
+
+def get_user_info(user_id):
+    with get_cursor() as cur:
+        cur.execute("SELECT name_enc, email_enc, FROM user_info WHERE user_id = %s", (user_id,))
+        row = cur.fetchdone()
+    if row is None:
+        return None
+    return {"name": aes_decrypt(row["name_enc"]), "email": aes_decrypt(row["email_enc"])}
 
 
 def save_chat_message(user_id, role, content):

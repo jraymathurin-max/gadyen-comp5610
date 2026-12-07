@@ -18,34 +18,11 @@
         <p><strong>Email:</strong> <span id="email">Loading...</span></p>
     </div>
 
+    <a href="/dashboard" class="personal-information">
+        <img src="/images/robot-icon.png" alt="">
+    </a>
+
     <script src="/network-bg.js"></script>
-    <script>
-        const params = new URLSearchParams(window.location.search);
-        document.getElementById("email").value = params.get("email") || "";
-
-        if (params.get("error")) {
-            document.getElementById("error-msg").style.display = "block";
-        }
-
-        fetch("/api/me")
-        .then(r => {
-            if (r.status === 401) {
-                window.location.href = "/";
-                return null;
-            }
-            return r.json();
-        })
-        .then(d => {
-            if (!d) return;
-            document.getElementById("name").textContent = d.name || "Not provided";
-            document.getElementById("email").textContent = d.email || "Not provided";
-            document.getElementById("username").textContent = d.username || "";
-        })
-        .catch(() => {
-            document.getElementById("name").textContent = "Could not load";
-            document.getElementById("email").textContent = "";
-            document.getElementById("username").textContent = "";
-        });
-    </script>
+    <script src="/user-info.js"></script>
 </body>
 </html>

@@ -17,7 +17,10 @@ import os
 import re
 import time
 import secrets
-from urllib.parse import urlparse
+import string
+import bcrypt
+from urllib.parse import urlparse, quote
+
 
 from dotenv import load_dotenv
 
@@ -29,7 +32,7 @@ from mysql.connector import errors  # noqa: E402
 
 from chatbot.security import (RateLimiter, filter_output, looks_like_injection,  # noqa: E402
                               redact_sensitive, validate_registration)
-from database.database import get_table, check_user, add_user, check_username, get_cursor  # noqa: E402
+from database.database import get_table, check_user, add_user, check_username, get_cursor, aes_decrypt, email_taken  # noqa: E402
 from gadyen_web import accounts  # noqa: E402
 from gadyen_web import conversations as store  # noqa: E402
 from gadyen_web.chatbot import (QUOTABLE, ChatError, forget_conversation, get_reply,  # noqa: E402
@@ -78,6 +81,8 @@ app.config.update(
 
 mail = Mail(app)
 otp_storage = {}
+otp_send_limiter = RateLimiter(limit=3, window=15 * 60) # Codes sent per IP
+OTP_MAX_ATTEMPTS = 5
 OTP_TTL = 600
 
 
@@ -130,7 +135,7 @@ def enforce_idle_timeout():
         session.clear()
         if request.path == "/dashboard":
             return redirect("/?error=idle")
-        if request.path.startswith(("/chat", "/conversations", "/me")):
+        if request.path.startswith(("/chat", "/conversations", "/me", "/api/me", "/user-info")):
             return jsonify(error="not_logged_in", reason="idle"), 401
         return None
     session["last_seen"] = now
@@ -145,7 +150,7 @@ def security_headers(resp):
     resp.headers.setdefault("X-Frame-Options", "DENY")
     resp.headers.setdefault("X-Content-Type-Options", "nosniff")
     resp.headers.setdefault("Referrer-Policy", "same-origin")
-    if request.path.startswith(("/chat", "/dashboard", "/conversations", "/me")):
+    if request.path.startswith(("/chat", "/dashboard", "/conversations", "/me", "/api/me", "/user-info")):
         resp.headers["Cache-Control"] = "no-store"
     return resp
 
@@ -166,15 +171,24 @@ def dashboard():
 # ------------------------------------------------------------------ auth
 @app.post("/register")
 def register():
-    print("REGISTER ROUTE REACHED")
+    ip = client_ip()
+    if not register_limiter.hit(ip) or not otp_send_limiter.hit(ip):
+        return redirect("/register.html?error=rate")
     name = request.form["name"].strip()
     email = request.form["email"].strip().lower()
     username = request.form["username"]
     password = request.form["password"]
 
+    if (validate_registration(username, password) or not name
+        or not EMAIL_RE.match(email) or len(password.encode("utf-8")) > 72):
+        return redirect("/register.html?error=policy")
+
     # re_enter_password = request.form["re_enter_password"]
     if check_username(username):
         return redirect("/register.html?error=1")
+
+    if email_taken(email):
+        return redirect("/register.html?error=email_taken")
 
     otp = ''.join(secrets.choice(string.digits) for _ in range(6))
     otp_storage[email] = {
@@ -201,17 +215,29 @@ def register():
 @app.get("/api/me")
 def user_info():
     if "user_id" not in session:
-        return jsonify(error="not_logged_in"), 401
+        return (jsonify(error="not_logged_in"), 401)
     with get_cursor() as cur:
         cur.execute(
-            "SELECT u.username, i.name, i.email "
+            "SELECT u.username, i.name_enc, i.email_enc "
             "FROM user_login u "
             "LEFT JOIN user_info i ON i.user_id = u.id "
             "WHERE u.id = %s",
             (session["user_id"],),
         )
         row = cur.fetchone()
-    return jsonify(row or {})
+    if not row:
+        return jsonify({})
+    return jsonify(
+        username=row["username"],
+        name=aes_decrypt(row["name_enc"]) if row["name_enc"] else None,
+        email=aes_decrypt(row["email_enc"]) if row["email_enc"] else None,
+    )
+
+@app.get("/user-info")
+def user_info_page():
+    if "user_id" not in session:
+        return redirect("/")
+    return send_from_directory(os.path.join(BASE_DIR, "views"), "user_info.html")
 
 @app.post("/verify")
 def verify_email():
@@ -223,7 +249,13 @@ def verify_email():
 
     stored_data = otp_storage.get(email)
 
+
     if not stored_data or time.time() > stored_data["expires"]:
+        otp_storage.pop(email, None)
+        return redirect("/register.html?error=expired")
+
+    stored_data["attempts"] = stored_data.get("attempts", 0) + 1
+    if stored_data["attempts"] > OTP_MAX_ATTEMPTS:
         otp_storage.pop(email, None)
         return redirect("/register.html?error=expired")
 
@@ -240,7 +272,11 @@ def verify_email():
             email,
         )
         print(f"User {stored_data['username']} verified and registered")
-    except errors.IntegrityError:
+    except errors.IntegrityError as e:
+        security_log.warning("register_conflict errno=%s msg=%s", e.errno, e.msg)
+        otp_storage.pop(email, None)
+        if 'email' in (e.msg or "").lower():
+            return redirect("/register.html?error=email_taken")
         return redirect("/register.html?error=1")
 
     otp_storage.pop(email, None)
@@ -279,22 +315,22 @@ def logout():
     return redirect("/")
 
 
-@app.get("/me")
-def me():
-    """Name of the signed-in user for the account menu. Also used by the page as a
-    keep-alive while the user is active."""
-    if "user_id" not in session:
-        return jsonify(error="not_logged_in"), 401
-    try:
-        profile = accounts.get_profile(session["user_id"])
-    except Exception:
-        app.logger.exception("could not load the account profile")
-        return jsonify(error="unavailable"), 500
-    if profile is None:
-        session.clear()
-        return jsonify(error="not_logged_in"), 401
-    return jsonify(name=profile["name"], username=profile["username"],
-                   idle_seconds=IDLE_TIMEOUT_SECONDS)
+# @app.get("/me")
+# def me():
+#     """Name of the signed-in user for the account menu. Also used by the page as a
+#     keep-alive while the user is active."""
+#     if "user_id" not in session:
+#         return jsonify(error="not_logged_in"), 401
+#     try:
+#         profile = accounts.get_profile(session["user_id"])
+#     except Exception:
+#         app.logger.exception("could not load the account profile")
+#         return jsonify(error="unavailable"), 500
+#     if profile is None:
+#         session.clear()
+#         return jsonify(error="not_logged_in"), 401
+#     return jsonify(name=profile["name"], username=profile["username"],
+#                    idle_seconds=IDLE_TIMEOUT_SECONDS)
 
 
 # ------------------------------------------------------------------ chat
